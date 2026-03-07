@@ -13,6 +13,9 @@ import pandas as pd
 import numpy as np
 import polars as pl
 from scipy.signal import savgol_filter
+from importlib import reload
+import injury_detection; reload(injury_detection)
+from injury_detection import InjuryDetector, DetectorConfig
 
 
 # =============================================================================
@@ -145,25 +148,11 @@ def load_real_data(path: str, framerate: float = 25.0) -> tuple[pd.DataFrame, pd
 
     parts_df = parts_pl.to_pandas()
     parts_df["part"] = parts_df["part_id"].map(PARTS).fillna(parts_df["part_id"].astype(str))
-    parts_df["second"] = (parts_df["frame"] // int(framerate)).astype(int)
-    parts_df = (
-        parts_df
-        .groupby(["second", "team", "jersey", "part_id", "part"], as_index=False)
-        [["x", "y", "z"]]
-        .mean()
-        .rename(columns={"second": "frame"})
-    )
-    parts_df = compute_kinematics(parts_df, dt=1.0)  # dt=1s after 1-second grouping
+
+    annotated_df = InjuryDetector(DetectorConfig(framerate=framerate)).analyze(parts_df)
+    parts_df = compute_kinematics(annotated_df, dt=1.0 / framerate)
 
     ball_df = ball_pl.to_pandas()
-    ball_df["second"] = (ball_df["frame"] // int(framerate)).astype(int)
-    ball_df = (
-        ball_df
-        .groupby("second", as_index=False)
-        [["bx", "by", "bz"]]
-        .mean()
-        .rename(columns={"second": "frame"})
-    )
 
     return parts_df, ball_df
 
@@ -543,9 +532,18 @@ def create_table_trace(parts_df, ball_df, frame):
     xs = fmt(frame_pelvis["x"])
     ys = fmt(frame_pelvis["y"])
     zs = fmt(frame_pelvis["z"])
-    speeds = fmt(frame_pelvis["speed"]) if "speed" in frame_pelvis else ["-"] * len(teams)
-    accels = fmt(frame_pelvis["accel"]) if "accel" in frame_pelvis else ["-"] * len(teams)
-    row_colors = [team_colors.get(t, "gray") for t in teams]
+    speeds = fmt(frame_pelvis["speed"]) if "speed" in frame_pelvis.columns else ["-"] * len(teams)
+    accels = fmt(frame_pelvis["accel"]) if "accel" in frame_pelvis.columns else ["-"] * len(teams)
+    risks_raw = frame_pelvis["risk"].tolist() if "risk" in frame_pelvis.columns else [0] * len(teams)
+    injury_labels = (
+        [", ".join(v) if v else "-" for v in frame_pelvis["injury_type"].tolist()]
+        if "injury_type" in frame_pelvis.columns
+        else ["-"] * len(teams)
+    )
+    row_colors = [
+        "#8B0000" if r == 1 else team_colors.get(t, "gray")
+        for t, r in zip(teams, risks_raw)
+    ]
 
     # Append ball row
     if ball_df is not None and not ball_df.empty:
@@ -559,19 +557,20 @@ def create_table_trace(parts_df, ball_df, frame):
             zs.append(f"{float(b['bz']):.2f}")
             speeds.append("-")
             accels.append("-")
+            injury_labels.append("-")
             row_colors.append("#FFD700")
 
     return go.Table(
         domain=dict(x=[0.70, 1.0], y=[0.0, 1.0]),
         header=dict(
-            values=["Team", "Jersey", "X (m)", "Y (m)", "Z (m)", "Speed (m/s)", "Accel (m/s²)"],
+            values=["Team", "Jersey", "X (m)", "Y (m)", "Z (m)", "Speed (m/s)", "Accel (m/s²)", "Injury Risk"],
             fill_color="#1a1a2e",
             font=dict(color="white", size=11),
             align="center",
             line_color="#333",
         ),
         cells=dict(
-            values=[teams, jerseys, xs, ys, zs, speeds, accels],
+            values=[teams, jerseys, xs, ys, zs, speeds, accels, injury_labels],
             fill_color=[row_colors],
             font=dict(color="white", size=10),
             align="center",
@@ -589,20 +588,34 @@ def build_figure(parts_df, ball_df, skeleton_connections):
 
     frames_list = sorted(parts_df["frame"].unique())
     pitch_traces = create_pitch_traces()
-    initial_player_traces = create_player_traces(parts_df, ball_df, skeleton_connections, frame=frames_list[0])
-    initial_table = create_table_trace(parts_df, ball_df, frame=frames_list[0])
+    n_pitch = len(pitch_traces)
 
+    # Pre-compute player + table traces for every frame
+    all_player_traces = {f: create_player_traces(parts_df, ball_df, skeleton_connections, frame=f) for f in frames_list}
+    all_table_traces  = {f: create_table_trace(parts_df, ball_df, frame=f) for f in frames_list}
+
+    # Pad player traces to a fixed length so the table always sits at the same index
+    max_player = max(len(t) for t in all_player_traces.values())
+    empty_trace = go.Scatter3d(x=[], y=[], z=[], mode="markers", hoverinfo="skip", showlegend=False)
+
+    def pad(traces):
+        return traces + [empty_trace] * (max_player - len(traces))
+
+    # Fixed indices: player traces occupy [n_pitch, n_pitch+max_player), table at n_pitch+max_player
+    player_indices = list(range(n_pitch, n_pitch + max_player))
+    table_index    = n_pitch + max_player
+
+    first = frames_list[0]
     fig = go.Figure(
-        data=pitch_traces + initial_player_traces + [initial_table],
+        data=pitch_traces + pad(all_player_traces[first]) + [all_table_traces[first]],
     )
 
-    # Animation frames
+    # Animation frames — only update player + table slots, pitch stays untouched
     anim_frames = []
     for f in frames_list:
-        player_traces = create_player_traces(parts_df, ball_df, skeleton_connections, frame=f)
-        table_trace = create_table_trace(parts_df, ball_df, frame=f)
         anim_frames.append(go.Frame(
-            data=pitch_traces + player_traces + [table_trace],
+            data=pad(all_player_traces[f]) + [all_table_traces[f]],
+            traces=player_indices + [table_index],
             name=str(f),
         ))
     fig.frames = anim_frames

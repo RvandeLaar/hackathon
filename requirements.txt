@@ -1,5 +1,6 @@
 numpy 
 pandas 
-pyarrow=23.0.1
+pyarrow==23.0.1
 scipy
 ipykernel
+matplotlib

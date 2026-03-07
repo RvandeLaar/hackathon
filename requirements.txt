@@ -1,23 +1,5 @@
-# Core numerical
-numpy>=1.26
-scipy>=1.11
-
-# Data wrangling
-pandas>=2.0
-pyarrow>=14.0
-
-# Visualization
-matplotlib>=3.8
-seaborn>=0.13
-plotly>=5.18
-
-# Notebook
-jupyter>=1.0
-ipykernel>=6.0
-ipywidgets>=8.0
-
-# Quick EDA profiling
-ydata-profiling>=4.6
-
-# Optional: faster parquet reading / querying
-duckdb>=0.10
+numpy 
+pandas 
+pyarrow 
+scipy
+ipykernel

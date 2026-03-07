@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 import pandas as pd
 import numpy as np
 import polars as pl
+from scipy.signal import savgol_filter
 
 
 # =============================================================================
@@ -55,7 +56,7 @@ def read_tf15_parquet(path: str | Path, framerate: float = 25.0):
       parts_df: frame, t, team, jersey, part_id, x, y, z  (polars DataFrame)
       ball_df:  frame, t, bx, by, bz, bvx, bvy, bvz       (polars DataFrame)
     """
-    df = pl.read_parquet(path).slice(0, 1000)
+    df = pl.read_parquet(path).slice(0, 300)
     meta = MatchMeta(framerate=framerate)
     dt = 1.0 / framerate
 
@@ -103,6 +104,38 @@ def read_tf15_parquet(path: str | Path, framerate: float = 25.0):
     return meta, parts_df, ball_df
 
 
+def compute_kinematics(parts_df: pd.DataFrame, dt: float = 1.0) -> pd.DataFrame:
+    """
+    Compute speed and acceleration magnitude from pelvis positions using Savitzky-Golay.
+    dt = time between frames (seconds). Result is merged onto all rows by (frame, team, jersey).
+    """
+    pelvis = parts_df[parts_df["part"] == "pelvis"].copy().sort_values(["team", "jersey", "frame"])
+    records = []
+
+    for _, grp in pelvis.groupby(["team", "jersey"]):
+        grp = grp.sort_values("frame").reset_index(drop=True)
+        n = len(grp)
+
+        if n < 5:
+            grp["speed"] = np.nan
+            grp["accel"] = np.nan
+        else:
+            window = min(7, n) if min(7, n) % 2 == 1 else min(7, n) - 1
+            poly = min(3, window - 1)
+            xyz = grp[["x", "y", "z"]].values
+
+            vel = savgol_filter(xyz, window, poly, deriv=1, delta=dt, axis=0)
+            acc = savgol_filter(xyz, window, poly, deriv=2, delta=dt, axis=0)
+
+            grp["speed"] = np.linalg.norm(vel, axis=1)
+            grp["accel"] = np.linalg.norm(acc, axis=1)
+
+        records.append(grp[["frame", "team", "jersey", "speed", "accel"]])
+
+    kinematics = pd.concat(records, ignore_index=True)
+    return parts_df.merge(kinematics, on=["frame", "team", "jersey"], how="left")
+
+
 def load_real_data(path: str, framerate: float = 25.0) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Load parquet and return (parts_df, ball_df) as pandas DataFrames.
@@ -120,6 +153,7 @@ def load_real_data(path: str, framerate: float = 25.0) -> tuple[pd.DataFrame, pd
         .mean()
         .rename(columns={"second": "frame"})
     )
+    parts_df = compute_kinematics(parts_df, dt=1.0)  # dt=1s after 1-second grouping
 
     ball_df = ball_pl.to_pandas()
     ball_df["second"] = (ball_df["frame"] // int(framerate)).astype(int)
@@ -140,27 +174,152 @@ def load_real_data(path: str, framerate: float = 25.0) -> tuple[pd.DataFrame, pd
 
 def create_pitch_traces(pitch_length=105, pitch_width=68):
     """Create 3D line traces for a regulation soccer pitch."""
-    
+
     traces = []
     half_l = pitch_length / 2
     half_w = pitch_width / 2
 
-    # Pitch surface
-    traces.append(go.Mesh3d(
-        x=[-half_l, half_l, half_l, -half_l],
-        y=[-half_w, -half_w, half_w, half_w],
-        z=[0, 0, 0, 0],
-        i=[0, 0], j=[1, 2], k=[2, 3],
-        color="#2d6a1e",
-        opacity=0.6,
-        hoverinfo="skip",
-    ))
+    # --- Tribune (stadium stands) ---
+    t_gap   = 3    # gap between pitch line and tribune inner edge (m)
+    t_depth = 18   # tribune horizontal depth (m)
+    t_height = 14  # tribune top height (m)
+    n_rows  = 7    # number of visible seating row lines
+    t_color = "#1a1a3e"   # dark navy seats
+    row_color = "#22224e"
+    apron_color = "#3a3228"  # concrete/track apron
 
-    def pitch_line(xs, ys, z=0.01):
+    rng = np.random.default_rng(42)
+    crowd_colors = ["#FF3333", "#3366FF", "#FFFFFF", "#FFAA00",
+                    "#FF66CC", "#33CCFF", "#FFFF33", "#66FF66"]
+
+    def crowd_on_slope(n, along_min, along_max, inner, depth, height, side, axis):
+        """Generate crowd dot positions on a sloped tribune surface."""
+        frac = rng.uniform(0.04, 0.96, n)
+        along = rng.uniform(along_min, along_max, n)
+        perp = inner + side * frac * depth
+        z = frac * height + 0.35  # slightly above surface (person height)
+        colors = rng.choice(crowd_colors, n).tolist()
+        if axis == "y":   # long sides: vary in x, slope in y
+            return along.tolist(), perp.tolist(), z.tolist(), colors
+        else:             # short sides: slope in x, vary in y
+            return perp.tolist(), along.tolist(), z.tolist(), colors
+
+    for sy in [-1, 1]:
+        yi = sy * (half_w + t_gap)           # inner bottom edge
+        yo = sy * (half_w + t_gap + t_depth) # outer top edge
+
+        # Apron (flat strip between pitch and tribune)
+        traces.append(go.Mesh3d(
+            x=[-half_l, half_l, half_l, -half_l],
+            y=[sy * half_w, sy * half_w, yi, yi],
+            z=[0, 0, 0, 0],
+            i=[0, 0], j=[1, 2], k=[2, 3],
+            color=apron_color, opacity=1.0,
+            hoverinfo="skip", showlegend=False,
+        ))
+        # Tribune slope surface
+        traces.append(go.Mesh3d(
+            x=[-half_l, half_l, half_l, -half_l],
+            y=[yi, yi, yo, yo],
+            z=[0, 0, t_height, t_height],
+            i=[0, 0], j=[1, 2], k=[2, 3],
+            color=t_color, opacity=1.0,
+            hoverinfo="skip", showlegend=False,
+        ))
+        # Seating row lines
+        for r in range(1, n_rows + 1):
+            frac = r / (n_rows + 1)
+            yr = yi + sy * frac * t_depth
+            zr = frac * t_height
+            traces.append(go.Scatter3d(
+                x=[-half_l, half_l], y=[yr, yr], z=[zr, zr],
+                mode="lines", line=dict(color=row_color, width=2),
+                hoverinfo="skip", showlegend=False,
+            ))
+        # Crowd
+        cx, cy, cz, cc = crowd_on_slope(
+            500, -half_l * 0.97, half_l * 0.97, yi, t_depth, t_height, sy, "y"
+        )
+        traces.append(go.Scatter3d(
+            x=cx, y=cy, z=cz, mode="markers",
+            marker=dict(size=2, color=cc),
+            hoverinfo="skip", showlegend=False,
+        ))
+
+    for sx in [-1, 1]:
+        xi = sx * (half_l + t_gap)
+        xo = sx * (half_l + t_gap + t_depth)
+
+        # Apron
+        traces.append(go.Mesh3d(
+            x=[sx * half_l, xi, xi, sx * half_l],
+            y=[-half_w, -half_w, half_w, half_w],
+            z=[0, 0, 0, 0],
+            i=[0, 0], j=[1, 2], k=[2, 3],
+            color=apron_color, opacity=1.0,
+            hoverinfo="skip", showlegend=False,
+        ))
+        # Tribune slope surface (inner edge at z=0, outer edge at z=t_height)
+        traces.append(go.Mesh3d(
+            x=[xi, xi, xo, xo],
+            y=[-half_w, half_w, half_w, -half_w],
+            z=[0, 0, t_height, t_height],
+            i=[0, 0], j=[1, 2], k=[2, 3],
+            color=t_color, opacity=1.0,
+            hoverinfo="skip", showlegend=False,
+        ))
+        # Seating row lines
+        for r in range(1, n_rows + 1):
+            frac = r / (n_rows + 1)
+            xr = xi + sx * frac * t_depth
+            zr = frac * t_height
+            traces.append(go.Scatter3d(
+                x=[xr, xr], y=[-half_w, half_w], z=[zr, zr],
+                mode="lines", line=dict(color=row_color, width=2),
+                hoverinfo="skip", showlegend=False,
+            ))
+        # Crowd
+        cx, cy, cz, cc = crowd_on_slope(
+            300, -half_w * 0.97, half_w * 0.97, xi, t_depth, t_height, sx, "x"
+        )
+        traces.append(go.Scatter3d(
+            x=cx, y=cy, z=cz, mode="markers",
+            marker=dict(size=2, color=cc),
+            hoverinfo="skip", showlegend=False,
+        ))
+
+    # --- Striped grass (alternating dark/light green mowing stripes) ---
+    n_stripes = 20
+    stripe_w = pitch_length / n_stripes
+    colors = ["#2d6a1e", "#3d8a28"]
+    for i in range(n_stripes):
+        x0 = -half_l + i * stripe_w
+        x1 = x0 + stripe_w
+        traces.append(go.Mesh3d(
+            x=[x0, x1, x1, x0],
+            y=[-half_w, -half_w, half_w, half_w],
+            z=[0, 0, 0, 0],
+            i=[0, 0], j=[1, 2], k=[2, 3],
+            color=colors[i % 2],
+            opacity=0.95,
+            hoverinfo="skip",
+            showlegend=False,
+        ))
+
+    def pitch_line(xs, ys, z=0.02, width=3):
         return go.Scatter3d(
             x=xs, y=ys, z=[z] * len(xs),
             mode="lines",
-            line=dict(color="white", width=3),
+            line=dict(color="white", width=width),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+
+    def spot(x, y, size=5):
+        return go.Scatter3d(
+            x=[x], y=[y], z=[0.02],
+            mode="markers",
+            marker=dict(size=size, color="white"),
             hoverinfo="skip",
             showlegend=False,
         )
@@ -169,44 +328,110 @@ def create_pitch_traces(pitch_length=105, pitch_width=68):
     traces.append(pitch_line(
         [-half_l, half_l, half_l, -half_l, -half_l],
         [-half_w, -half_w, half_w, half_w, -half_w],
+        width=4,
     ))
 
     # Halfway line
     traces.append(pitch_line([0, 0], [-half_w, half_w]))
 
-    # Center circle
-    theta = np.linspace(0, 2 * np.pi, 60)
+    # Center circle (r=9.15m)
+    theta = np.linspace(0, 2 * np.pi, 80)
     traces.append(pitch_line(
         (9.15 * np.cos(theta)).tolist(),
         (9.15 * np.sin(theta)).tolist(),
     ))
 
-    # Penalty areas (16.5m x 40.3m)
+    # Center spot
+    traces.append(spot(0, 0))
+
+    # Corner arcs (r=1m, quarter circles)
+    for cx, cy, t0, t1 in [
+        (-half_l, -half_w,  0,         np.pi / 2),
+        ( half_l, -half_w,  np.pi / 2, np.pi),
+        ( half_l,  half_w,  np.pi,     3 * np.pi / 2),
+        (-half_l,  half_w,  3 * np.pi / 2, 2 * np.pi),
+    ]:
+        arc = np.linspace(t0, t1, 20)
+        traces.append(pitch_line(
+            (cx + np.cos(arc)).tolist(),
+            (cy + np.sin(arc)).tolist(),
+        ))
+
     for side in [-1, 1]:
         px = side * half_l
+        penalty_x = side * (half_l - 11)  # penalty spot
+
+        # Penalty area (16.5m deep, 40.3m wide)
         bx = side * (half_l - 16.5)
-        traces.append(pitch_line(
-            [px, bx, bx, px],
-            [-20.15, -20.15, 20.15, 20.15],
-        ))
-        # Goal area (5.5m x 18.3m)
+        traces.append(pitch_line([px, bx, bx, px], [-20.15, -20.15, 20.15, 20.15]))
+
+        # Goal area (5.5m deep, 18.3m wide)
         gx = side * (half_l - 5.5)
-        traces.append(pitch_line(
-            [px, gx, gx, px],
-            [-9.15, -9.15, 9.15, 9.15],
-        ))
-        # Goal (7.32m wide, 2.44m tall)
-        gw = 3.66
-        gh = 2.44
-        traces.append(go.Scatter3d(
-            x=[px, px, px, px, px],
-            y=[-gw, gw, gw, -gw, -gw],
-            z=[0, 0, gh, gh, 0],
-            mode="lines",
-            line=dict(color="white", width=5),
-            hoverinfo="skip",
-            showlegend=False,
-        ))
+        traces.append(pitch_line([px, gx, gx, px], [-9.15, -9.15, 9.15, 9.15]))
+
+        # Penalty spot
+        traces.append(spot(penalty_x, 0))
+
+        # Penalty arc (r=9.15m centered on penalty spot, only outside penalty area)
+        arc_theta = np.linspace(0, 2 * np.pi, 200)
+        ax = penalty_x + 9.15 * np.cos(arc_theta)
+        ay = 9.15 * np.sin(arc_theta)
+        # Keep only points outside the penalty box
+        outside = side * ax < side * bx  # beyond the penalty area line
+        # Build segments (split where mask changes to avoid connecting gaps)
+        mask = outside
+        xs_arc, ys_arc = [], []
+        for j in range(len(arc_theta)):
+            if mask[j]:
+                xs_arc.append(float(ax[j]))
+                ys_arc.append(float(ay[j]))
+            else:
+                if xs_arc:
+                    traces.append(pitch_line(xs_arc, ys_arc))
+                    xs_arc, ys_arc = [], []
+        if xs_arc:
+            traces.append(pitch_line(xs_arc, ys_arc))
+
+        # 3D Goal — full frame with depth (2.44m into pitch)
+        gw = 3.66   # half-width
+        gh = 2.44   # height
+        gd = side * (-2.44)  # depth direction (into pitch)
+        # 8 corners of goal box: front (on goal line) and back
+        # Front: fl=front-left, fr=front-right (at pitch goal line)
+        # Back:  bl, br
+        fl = [px, -gw, 0]
+        fr = [px,  gw, 0]
+        fl_t = [px, -gw, gh]
+        fr_t = [px,  gw, gh]
+        bl = [px + gd, -gw, 0]
+        br = [px + gd,  gw, 0]
+        bl_t = [px + gd, -gw, gh]
+        br_t = [px + gd,  gw, gh]
+
+        def goal_edge(p1, p2):
+            return go.Scatter3d(
+                x=[p1[0], p2[0]], y=[p1[1], p2[1]], z=[p1[2], p2[2]],
+                mode="lines",
+                line=dict(color="white", width=5),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+
+        # Front frame
+        traces.append(goal_edge(fl, fr))       # bottom crossbar front
+        traces.append(goal_edge(fl, fl_t))     # left post front
+        traces.append(goal_edge(fr, fr_t))     # right post front
+        traces.append(goal_edge(fl_t, fr_t))   # top crossbar
+        # Back frame
+        traces.append(goal_edge(bl, br))
+        traces.append(goal_edge(bl, bl_t))
+        traces.append(goal_edge(br, br_t))
+        traces.append(goal_edge(bl_t, br_t))
+        # Side connections
+        traces.append(goal_edge(fl, bl))
+        traces.append(goal_edge(fr, br))
+        traces.append(goal_edge(fl_t, bl_t))
+        traces.append(goal_edge(fr_t, br_t))
 
     return traces
 
@@ -222,7 +447,7 @@ def create_player_traces(parts_df, ball_df, skeleton_connections, frame=1):
     frame_parts = parts_df[parts_df["frame"] == frame]
 
     # Team colors: keyed by integer team id
-    team_palette = ["#D2122E", "#1E90FF", "#00CC66", "#FF8800"]
+    team_palette = ["#ADD010", "#1E90FF", "#00CC66", "#FF8800"]
 
     team_ids = sorted(parts_df["team"].unique())
     team_colors = {tid: team_palette[i % len(team_palette)] for i, tid in enumerate(team_ids)}
@@ -296,7 +521,67 @@ def create_player_traces(parts_df, ball_df, skeleton_connections, frame=1):
 
 
 # =============================================================================
-# 4. BUILD THE ANIMATED FIGURE WITH FRAME SLIDER
+# 4. PLAYER TABLE
+# =============================================================================
+
+def create_table_trace(parts_df, ball_df, frame):
+    """Table showing pelvis x, y, z per player + ball position for a given frame."""
+    team_palette = ["#ADD010", "#1E90FF", "#00CC66", "#FF8800"]
+    team_ids = sorted(parts_df["team"].unique())
+    team_colors = {tid: team_palette[i % len(team_palette)] for i, tid in enumerate(team_ids)}
+
+    frame_pelvis = (
+        parts_df[(parts_df["frame"] == frame) & (parts_df["part"] == "pelvis")]
+        .sort_values(["team", "jersey"])
+    )
+
+    def fmt(series):
+        return [f"{float(v):.2f}" for v in series]
+
+    teams = frame_pelvis["team"].tolist()
+    jerseys = frame_pelvis["jersey"].tolist()
+    xs = fmt(frame_pelvis["x"])
+    ys = fmt(frame_pelvis["y"])
+    zs = fmt(frame_pelvis["z"])
+    speeds = fmt(frame_pelvis["speed"]) if "speed" in frame_pelvis else ["-"] * len(teams)
+    accels = fmt(frame_pelvis["accel"]) if "accel" in frame_pelvis else ["-"] * len(teams)
+    row_colors = [team_colors.get(t, "gray") for t in teams]
+
+    # Append ball row
+    if ball_df is not None and not ball_df.empty:
+        frame_ball = ball_df[ball_df["frame"] == frame]
+        if not frame_ball.empty:
+            b = frame_ball.iloc[0]
+            teams.append("Ball")
+            jerseys.append("-")
+            xs.append(f"{float(b['bx']):.2f}")
+            ys.append(f"{float(b['by']):.2f}")
+            zs.append(f"{float(b['bz']):.2f}")
+            speeds.append("-")
+            accels.append("-")
+            row_colors.append("#FFD700")
+
+    return go.Table(
+        domain=dict(x=[0.70, 1.0], y=[0.0, 1.0]),
+        header=dict(
+            values=["Team", "Jersey", "X (m)", "Y (m)", "Z (m)", "Speed (m/s)", "Accel (m/s²)"],
+            fill_color="#1a1a2e",
+            font=dict(color="white", size=11),
+            align="center",
+            line_color="#333",
+        ),
+        cells=dict(
+            values=[teams, jerseys, xs, ys, zs, speeds, accels],
+            fill_color=[row_colors],
+            font=dict(color="white", size=10),
+            align="center",
+            line_color="#333",
+        ),
+    )
+
+
+# =============================================================================
+# 5. BUILD THE ANIMATED FIGURE WITH FRAME SLIDER
 # =============================================================================
 
 def build_figure(parts_df, ball_df, skeleton_connections):
@@ -305,17 +590,19 @@ def build_figure(parts_df, ball_df, skeleton_connections):
     frames_list = sorted(parts_df["frame"].unique())
     pitch_traces = create_pitch_traces()
     initial_player_traces = create_player_traces(parts_df, ball_df, skeleton_connections, frame=frames_list[0])
+    initial_table = create_table_trace(parts_df, ball_df, frame=frames_list[0])
 
     fig = go.Figure(
-        data=pitch_traces + initial_player_traces,
+        data=pitch_traces + initial_player_traces + [initial_table],
     )
 
     # Animation frames
     anim_frames = []
     for f in frames_list:
         player_traces = create_player_traces(parts_df, ball_df, skeleton_connections, frame=f)
+        table_trace = create_table_trace(parts_df, ball_df, frame=f)
         anim_frames.append(go.Frame(
-            data=pitch_traces + player_traces,
+            data=pitch_traces + player_traces + [table_trace],
             name=str(f),
         ))
     fig.frames = anim_frames
@@ -348,9 +635,10 @@ def build_figure(parts_df, ball_df, skeleton_connections):
     fig.update_layout(
         title=dict(text="3D Match Visualization", font=dict(size=20)),
         scene=dict(
-            xaxis=dict(title="X (m)", range=[-55, 55], backgroundcolor="#1a1a2e"),
-            yaxis=dict(title="Y (m)", range=[-37, 37], backgroundcolor="#1a1a2e"),
-            zaxis=dict(title="Z (m)", range=[0, 3], backgroundcolor="#1a1a2e"),
+            domain=dict(x=[0.0, 0.68], y=[0.0, 1.0]),
+            xaxis=dict(title="X (m)", range=[-76, 76], backgroundcolor="#0a0a1a"),
+            yaxis=dict(title="Y (m)", range=[-58, 58], backgroundcolor="#0a0a1a"),
+            zaxis=dict(title="Z (m)", range=[0, 16], backgroundcolor="#0a0a1a"),
             aspectmode="manual",
             aspectratio=dict(x=2, y=1.3, z=0.3),
             camera=dict(
@@ -363,7 +651,7 @@ def build_figure(parts_df, ball_df, skeleton_connections):
         paper_bgcolor="#0f0f1a",
         font=dict(color="white"),
         margin=dict(l=0, r=0, t=40, b=0),
-        width=1200,
+        width=1400,
         height=700,
     )
 

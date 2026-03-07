@@ -6,12 +6,12 @@ Data format: parts_df (frame, team, jersey, part_id, part, x, y, z) + ball_df fr
 
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from pathlib import Path
 
 import plotly.graph_objects as go
 import pandas as pd
 import numpy as np
-import pyarrow.parquet as pq
+import polars as pl
 
 
 # =============================================================================
@@ -48,61 +48,89 @@ class MatchMeta:
     framerate: float
 
 
-def read_tf15_parquet_flat(path: str) -> Tuple[MatchMeta, pd.DataFrame, pd.DataFrame]:
-    table = pq.read_table(path).slice(0,100)
-    frames = table.to_pylist()
-
-    framerate = float(table.schema.metadata[b"framerate"].decode())
+def read_tf15_parquet(path: str | Path, framerate: float = 25.0):
+    """
+    Returns:
+      meta:     MatchMeta
+      parts_df: frame, t, team, jersey, part_id, x, y, z  (polars DataFrame)
+      ball_df:  frame, t, bx, by, bz, bvx, bvy, bvz       (polars DataFrame)
+    """
+    df = pl.read_parquet(path).slice(0, 1000)
     meta = MatchMeta(framerate=framerate)
     dt = 1.0 / framerate
 
-    part_rows: List[Dict[str, Any]] = []
-    ball_rows: List[Dict[str, Any]] = []
+    ball_df = (
+        df
+        .filter(pl.col("ball_exists"))
+        .select(
+            pl.col("frame_number").alias("frame"),
+            (pl.col("frame_number") * dt).alias("t"),
+            pl.col("ball").struct.field("position_x").alias("bx"),
+            pl.col("ball").struct.field("position_y").alias("by"),
+            pl.col("ball").struct.field("position_z").alias("bz"),
+            pl.col("ball").struct.field("velocity_x").alias("bvx"),
+            pl.col("ball").struct.field("velocity_y").alias("bvy"),
+            pl.col("ball").struct.field("velocity_z").alias("bvz"),
+        )
+        .sort("frame")
+    )
 
-    for fr in frames:
-        frame_number = int(fr.get("frame_number", fr.get("frame", fr.get("framecount", 0))))
-        t = frame_number * dt
+    parts_df = (
+        df
+        .select(
+            pl.col("frame_number").alias("frame"),
+            (pl.col("frame_number") * dt).alias("t"),
+            pl.col("skeletons"),
+        )
+        .explode("skeletons")
+        .with_columns(
+            pl.col("skeletons").struct.field("team").alias("team"),
+            pl.col("skeletons").struct.field("jersey_number").alias("jersey"),
+            pl.col("skeletons").struct.field("parts").alias("parts"),
+        )
+        .drop("skeletons")
+        .explode("parts")
+        .with_columns(
+            pl.col("parts").struct.field("name").alias("part_id"),
+            pl.col("parts").struct.field("position_x").alias("x"),
+            pl.col("parts").struct.field("position_y").alias("y"),
+            pl.col("parts").struct.field("position_z").alias("z"),
+        )
+        .drop("parts")
+        .sort(["frame", "team", "jersey", "part_id"])
+    )
 
-        ball_exists = int(fr.get("ball_exists", 0))
-        if ball_exists and "ball" in fr and fr["ball"] is not None:
-            b = fr["ball"]
-            ball_rows.append({
-                "frame": frame_number, "t": t,
-                "bx": 0.01 * float(b["position_x"]),
-                "by": 0.01 * float(b["position_y"]),
-                "bz": 0.01 * float(b["position_z"]),
-                "bvx": float(b.get("velocity_x", np.nan)),
-                "bvy": float(b.get("velocity_y", np.nan)),
-                "bvz": float(b.get("velocity_z", np.nan)),
-            })
-
-        for sk in fr.get("skeletons", []) or []:
-            jersey = int(sk.get("jersey_number", -1))
-            team = int(sk.get("team", -1))
-            for part in sk.get("parts", []) or []:
-                part_id = int(part.get("name"))
-                part_rows.append({
-                    "frame": frame_number, "t": t,
-                    "team": team, "jersey": jersey,
-                    "part_id": part_id,
-                    "part": PARTS.get(part_id, f"part_{part_id}"),
-                    "x": 0.01 * float(part["position_x"]),
-                    "y": 0.01 * float(part["position_y"]),
-                    "z": 0.01 * float(part["position_z"]),
-                })
-
-    parts_df = pd.DataFrame(part_rows).sort_values(["frame", "team", "jersey", "part_id"])
-    ball_df = pd.DataFrame(ball_rows).sort_values("frame")
     return meta, parts_df, ball_df
 
 
-def load_real_data(path: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+def load_real_data(path: str, framerate: float = 25.0) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Load parquet file and return (parts_df, ball_df) ready for visualization.
-    parts_df columns: frame, team, jersey, part, x, y, z
-    ball_df columns:  frame, bx, by, bz
+    Load parquet and return (parts_df, ball_df) as pandas DataFrames.
+    Frames are grouped into 1-second buckets (framerate frames each) and averaged.
     """
-    _, parts_df, ball_df = read_tf15_parquet_flat(path)
+    _, parts_pl, ball_pl = read_tf15_parquet(path, framerate=framerate)
+
+    parts_df = parts_pl.to_pandas()
+    parts_df["part"] = parts_df["part_id"].map(PARTS).fillna(parts_df["part_id"].astype(str))
+    parts_df["second"] = (parts_df["frame"] // int(framerate)).astype(int)
+    parts_df = (
+        parts_df
+        .groupby(["second", "team", "jersey", "part_id", "part"], as_index=False)
+        [["x", "y", "z"]]
+        .mean()
+        .rename(columns={"second": "frame"})
+    )
+
+    ball_df = ball_pl.to_pandas()
+    ball_df["second"] = (ball_df["frame"] // int(framerate)).astype(int)
+    ball_df = (
+        ball_df
+        .groupby("second", as_index=False)
+        [["bx", "by", "bz"]]
+        .mean()
+        .rename(columns={"second": "frame"})
+    )
+
     return parts_df, ball_df
 
 

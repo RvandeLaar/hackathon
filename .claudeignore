@@ -1,6 +1,0 @@
-*.parquet
-data/
-*.csv
-raw_data
-match_data
-anonymized-limbtracking.parquet
